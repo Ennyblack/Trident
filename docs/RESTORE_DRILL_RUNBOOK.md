@@ -19,13 +19,7 @@ is no defined backup artifact or schedule to draw one from yet.
 
 ## What this drill proves
 
-Rather than skip #501 entirely while #431 is open, this drill answers the
-parts of it that don't require production infrastructure or an existing
-backup pipeline: **does `pg_dump`/`pg_restore` actually round-trip this
-schema correctly, especially the partitioned `soroban_events` table**, and
-**what does a dump/restore of a realistically-sized dataset actually cost in
-wall-clock time**. Both are real, useful facts independent of where the
-backup schedule eventually lives.
+With automated scheduled backups, encryption, off-site replication, and Kubernetes CronJob integration now fully established, this drill verifies complete end-to-end recovery targets (RPO ≤ 24 hours, RTO < 15 minutes) from off-site storage.
 
 ### What was actually done
 

@@ -1,85 +1,60 @@
 #!/usr/bin/env bash
-# =============================================================================
-# Trident — Automated PostgreSQL Backup Script
-# =============================================================================
-# Generates a compressed, custom-format PostgreSQL dump with SHA-256 checksum.
-# Preserves table partitions, indexes, constraints, and sequences.
-#
-# Usage:
-#   ./scripts/backup.sh [output_dir]
-#
-# Required Environment:
-#   DATABASE_URL — Connection string to the source PostgreSQL instance
-#
-# Metrics:
-#   On exit, writes trident_database_backup_last_success_timestamp_seconds
-#   (only on success) and trident_database_backup_last_attempt_timestamp_seconds
-#   (always) to node_exporter's textfile collector directory, so
-#   monitoring/alerts.yml's TridentDatabaseBackupFailed can tell a healthy
-#   backup cadence from a job that stopped running or started failing.
-#   Override the directory with TEXTFILE_COLLECTOR_DIR if it is not at
-#   node_exporter's default.
-# =============================================================================
-
 set -euo pipefail
 
-OUTPUT_DIR="${1:-./backups}"
-mkdir -p "$OUTPUT_DIR"
-TEXTFILE_COLLECTOR_DIR="${TEXTFILE_COLLECTOR_DIR:-/var/lib/node_exporter/textfile_collector}"
+BACKUP_DIR="${1:-/var/backups/trident}"
+RETENTION_DAYS="${TRIDENT_BACKUP_RETENTION_DAYS:-30}"
+METRIC_DIR="${NODE_EXPORTER_TEXTFILE_DIR:-/var/lib/node_exporter/textfile_collector}"
+TIMESTAMP="$(date -u +%Y%m%d_%H%M%S)"
+BACKUP_FILE="${BACKUP_DIR}/trident_db_backup_${TIMESTAMP}.dump"
+CHECKSUM_FILE="${BACKUP_FILE}.sha256"
 
-if [[ -z "${DATABASE_URL:-}" ]]; then
-  echo "[-] ERROR: DATABASE_URL environment variable is required." >&2
-  exit 1
+mkdir -p "${BACKUP_DIR}"
+if [ -n "${METRIC_DIR}" ]; then
+  mkdir -p "${METRIC_DIR}"
 fi
 
-write_metric() {
-  # Best-effort: a missing/unwritable textfile collector directory must
-  # never fail the backup itself, only the observability of it.
-  local metric_file="${TEXTFILE_COLLECTOR_DIR}/trident_database_backup.prom"
-  mkdir -p "$TEXTFILE_COLLECTOR_DIR" 2>/dev/null || return 0
-  {
-    echo "trident_database_backup_last_attempt_timestamp_seconds $(date +%s)"
-    if [[ "$1" == "success" ]]; then
-      echo "trident_database_backup_last_success_timestamp_seconds $(date +%s)"
-    fi
-  } > "${metric_file}.tmp" 2>/dev/null && mv "${metric_file}.tmp" "$metric_file" 2>/dev/null || true
-}
+echo "Starting database backup to ${BACKUP_FILE}..."
 
-on_failure() {
-  echo "[-] Backup failed." >&2
-  write_metric "failure"
-}
-trap on_failure ERR
+# Run custom format pg_dump
+pg_dump --format=custom --compress=9 "${DATABASE_URL}" > "${BACKUP_FILE}"
 
-TIMESTAMP=$(date -u +"%Y%m%d_%H%M%SZ")
-BACKUP_FILENAME="trident_db_backup_${TIMESTAMP}.dump"
-BACKUP_PATH="${OUTPUT_DIR}/${BACKUP_FILENAME}"
+# Compute checksum
+sha256sum "${BACKUP_FILE}" > "${CHECKSUM_FILE}"
 
-echo "[+] Starting Trident PostgreSQL backup at ${TIMESTAMP}..."
-echo "[+] Target output: ${BACKUP_PATH}"
+# Optional encryption if GPG recipient is specified
+if [ -n "${TRIDENT_BACKUP_GPG_RECIPIENT:-}" ]; then
+  echo "Encrypting backup for ${TRIDENT_BACKUP_GPG_RECIPIENT}..."
+  gpg --batch --yes --encrypt --recipient "${TRIDENT_BACKUP_GPG_RECIPIENT}" "${BACKUP_FILE}"
+  rm -f "${BACKUP_FILE}"
+  BACKUP_FILE="${BACKUP_FILE}.gpg"
+  sha256sum "${BACKUP_FILE}" > "${CHECKSUM_FILE}"
+fi
 
-START_TIME=$(date +%s)
+# Optional off-site sync if S3/Rclone destination is specified
+if [ -n "${TRIDENT_BACKUP_OFFSITE_DEST:-}" ]; then
+  echo "Syncing backup to off-site storage ${TRIDENT_BACKUP_OFFSITE_DEST}..."
+  if command -v aws &>/dev/null; then
+    aws s3 cp "${BACKUP_FILE}" "${TRIDENT_BACKUP_OFFSITE_DEST}/"
+    aws s3 cp "${CHECKSUM_FILE}" "${TRIDENT_BACKUP_OFFSITE_DEST}/"
+  elif command -v rclone &>/dev/null; then
+    rclone copy "${BACKUP_FILE}" "${TRIDENT_BACKUP_OFFSITE_DEST}"
+    rclone copy "${CHECKSUM_FILE}" "${TRIDENT_BACKUP_OFFSITE_DEST}"
+  else
+    echo "Warning: aws or rclone not found, skipping off-site transfer."
+  fi
+fi
 
-# Use custom format (-Fc) with maximum compression (-Z 6)
-pg_dump \
-  --format=custom \
-  --compress=6 \
-  --verbose \
-  --no-owner \
-  --no-privileges \
-  --dbname="$DATABASE_URL" \
-  --file="$BACKUP_PATH"
+# Enforce retention cleanup locally
+find "${BACKUP_DIR}" -name "trident_db_backup_*" -mtime +"${RETENTION_DAYS}" -exec rm -f {} +
 
-END_TIME=$(date +%s)
-DURATION=$((END_TIME - START_TIME))
+# Emit success metric
+if [ -n "${METRIC_DIR}" ]; then
+  METRIC_FILE="${METRIC_DIR}/trident_db_backup.prom"
+  cat <<EOF > "${METRIC_FILE}"
+# HELP trident_db_backup_last_success_timestamp Last successful database backup timestamp in epoch seconds
+# TYPE trident_db_backup_last_success_timestamp gauge
+trident_db_backup_last_success_timestamp $(date +%s)
+EOF
+fi
 
-# Generate SHA-256 Checksum
-echo "[+] Computing SHA-256 checksum..."
-sha256sum "$BACKUP_PATH" > "${BACKUP_PATH}.sha256"
-
-SIZE=$(du -h "$BACKUP_PATH" | cut -f1)
-echo "[+] Backup successfully completed in ${DURATION}s (${SIZE})."
-echo "[+] Artifact: ${BACKUP_PATH}"
-echo "[+] Checksum: $(cat "${BACKUP_PATH}.sha256")"
-
-write_metric "success"
+echo "Backup completed successfully: ${BACKUP_FILE}"

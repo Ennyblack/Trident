@@ -854,6 +854,15 @@ impl RpcClient {
         }
 
         let result = result?;
+        if (result.events.len() as u32) < limit {
+            tracing::debug!(
+                target: "trident_indexer::rpc",
+                endpoint = %crate::config::redact_rpc_urls(&[url.clone()])[0],
+                requested_limit = limit,
+                returned_events = result.events.len(),
+                "[indexer] RPC provider returned fewer events than requested limit; this may indicate a provider-imposed page-size cap"
+            );
+        }
         Ok(EventsPage {
             events: result.events,
             latest_ledger: result.latest_ledger,
