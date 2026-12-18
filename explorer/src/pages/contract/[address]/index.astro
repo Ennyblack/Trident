@@ -298,7 +298,7 @@ function filterUrl(overrides: Record<string, string>): string {
                 class="hover:bg-gray-900/60 cursor-pointer transition-colors"
                 data-href={`/contract/${address}/event/${e.id}?network=${network}`}
               >
-                <td class="px-4 py-3 text-gray-400 whitespace-nowrap text-xs" title={e.ledger_timestamp}>
+                <td class="px-4 py-3 text-gray-400 whitespace-nowrap text-xs" data-ts={e.ledger_timestamp} title={e.ledger_timestamp}>
                   {relativeTime(e.ledger_timestamp)}
                 </td>
                 <td class="px-4 py-3 font-mono text-gray-300 text-xs">
@@ -370,6 +370,33 @@ function filterUrl(overrides: Record<string, string>): string {
 </script>
 
 <script>
+  function updateRelativeTimes() {
+    const cells = document.querySelectorAll('td[data-ts]');
+    cells.forEach((cell) => {
+      const ts = cell.getAttribute('data-ts');
+      if (!ts) return;
+      const date = new Date(ts);
+      const seconds = Math.floor((Date.now() - date.getTime()) / 1000);
+      let rel = 'just now';
+      if (seconds < 60) {
+        rel = 'just now';
+      } else if (seconds < 3600) {
+        const m = Math.floor(seconds / 60);
+        rel = `${m} min${m === 1 ? '' : 's'} ago`;
+      } else if (seconds < 86400) {
+        const h = Math.floor(seconds / 3600);
+        rel = `${h} hr${h === 1 ? '' : 's'} ago`;
+      } else {
+        const d = Math.floor(seconds / 86400);
+        rel = `${d} day${d === 1 ? '' : 's'} ago`;
+      }
+      cell.textContent = rel;
+    });
+  }
+  setInterval(() => {
+    if (!document.hidden) updateRelativeTimes();
+  }, 30000);
+
   // Copy address button
   const copyBtn = document.getElementById('copy-address') as HTMLButtonElement | null;
   if (copyBtn) {
